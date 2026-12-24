@@ -33,17 +33,24 @@ def _string_value(node: Any, source: bytes) -> str | None:
 
 
 def _local_value(identifier: Any, source: bytes) -> Any:
-    """The expression last assigned to *identifier* by a ``local`` visible to it."""
+    """The expression last assigned to *identifier* in the blocks around it."""
     name = _read_text(identifier, source)
     scope = identifier.parent
     while scope is not None:
         found = None
+        previous = None
         for child in scope.children:
             if child.end_byte > identifier.start_byte:
                 break
-            if child.type != "variable_declaration":
+            # `local x: T = v` parses as an ERROR and then `T = v`.
+            typed, previous = previous == "ERROR", child.type
+            if child.type == "variable_declaration":
+                assignments = child.named_children
+            elif child.type == "assignment_statement" and not typed:
+                assignments = [child]
+            else:
                 continue
-            for assignment in child.named_children:
+            for assignment in assignments:
                 if assignment.type != "assignment_statement" or len(assignment.named_children) != 2:
                     continue
                 names, values = assignment.named_children
@@ -98,6 +105,35 @@ def roblox_instance_path(expr: Any, source: bytes) -> list[str] | None:
     return None
 
 
+def _stays_in_root(path: Path, root: Path | None) -> bool:
+    """True when *path* can be stat-ed without following a symlink out of *root*.
+
+    Links are read, never followed: on Windows even resolving one that targets
+    a UNC share contacts that host (GHSA-g6c9-j4vm-mwq4).
+    """
+    if root is None:
+        return _safe_to_probe(path, root)
+    base = os.path.abspath(root)
+    target = os.path.abspath(path)
+    for _ in range(40):  # the usual OS limit on chained links
+        if not _safe_to_probe(Path(target), Path(base)):
+            return False
+        here = base
+        parts = Path(target).relative_to(base).parts
+        for index, part in enumerate(parts):
+            here = os.path.join(here, part)
+            if os.path.islink(here):
+                try:
+                    link = os.readlink(here)
+                except OSError:
+                    return False
+                target = os.path.normpath(os.path.join(os.path.dirname(here), link, *parts[index + 1:]))
+                break
+        else:
+            return True
+    return False
+
+
 def _scan_root(script: Path) -> Path | None:
     """The scan root spelled the way *script* is.
 
@@ -137,6 +173,8 @@ def _rojo_mounts(start: Path, root: Path | None) -> tuple[_Mount, ...]:
         project = folder / "default.project.json"
         if not _safe_to_probe(project, root):
             break
+        if not _stays_in_root(project, root):
+            continue
         try:
             return _read_mounts(str(project), project.stat().st_mtime_ns)
         except OSError:
@@ -146,7 +184,7 @@ def _rojo_mounts(start: Path, root: Path | None) -> tuple[_Mount, ...]:
 
 def _module_file(base: Path, root: Path | None) -> Path | None:
     for candidate in (base, *(Path(f"{base}{suffix}") for suffix in _SUFFIXES)):
-        if (candidate.suffix in (".lua", ".luau") and _safe_to_probe(candidate, root)
+        if (candidate.suffix in (".lua", ".luau") and _stays_in_root(candidate, root)
                 and candidate.is_file()):
             return candidate
     return None

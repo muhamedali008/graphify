@@ -292,6 +292,62 @@ def test_roblox_require_under_symlinked_root(tmp_path):
     assert ("src_main", "src_helper", "imports") in _import_edges(result)
 
 
+def test_roblox_require_uses_last_assignment_of_a_reassigned_local(tmp_path):
+    edges = _roblox_edges(
+        tmp_path,
+        {
+            "src/Main.luau": "local folder = script.Parent.Old\nfolder = script.Parent.New\n"
+            "local M = require(folder.Mod)\n",
+            "src/Old/Mod.luau": _COINS,
+            "src/New/Mod.luau": _COINS,
+        },
+    )
+    assert edges == {("src_main", "src_new_mod")}
+
+
+@pytest.mark.parametrize("linked", ["default.project.json", "src/shared", "src/shared/Coins.luau"])
+def test_roblox_require_never_follows_a_symlink_out_of_the_scan_root(tmp_path, monkeypatch, linked):
+    """Following one is enough to leak SMB credentials when it targets a UNC share."""
+    game = tmp_path / "game"
+    _write(tmp_path / "outside" / "default.project.json", _ROJO_PROJECT)
+    _write(tmp_path / "outside" / "src" / "shared" / "Coins.luau", _COINS)
+    main = _write(game / "src/server/Main.luau", "local C = require(ReplicatedStorage.Shared.Coins)\n")
+    if linked != "default.project.json":
+        _write(game / "default.project.json", _ROJO_PROJECT)
+    link = game / linked
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(tmp_path / "outside" / linked)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+
+    followed = []
+    for name in ("stat", "is_file"):
+        real = getattr(Path, name)
+
+        def spy(self, *args, _real=real, **kwargs):
+            if self.is_relative_to(link):
+                followed.append(self)
+            return _real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, name, spy)
+    result = extract([main], root=game, cache_root=tmp_path / "cache", parallel=False)
+    assert _import_edges(result) == set()
+    assert followed == []
+
+
+def test_roblox_require_follows_a_symlink_inside_the_scan_root(tmp_path):
+    _write(tmp_path / "real" / "Helper.luau", _COINS)
+    _write(tmp_path / "src" / "Main.luau", "local H = require(script.Parent.lib.Helper)\n")
+    try:
+        (tmp_path / "src" / "lib").symlink_to(Path("..") / "real", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    files = [tmp_path / "src" / "Main.luau", tmp_path / "src" / "lib" / "Helper.luau"]
+    result = extract(files, root=tmp_path, cache_root=tmp_path / "cache", parallel=False)
+    assert len(_import_edges(result)) == 1
+
+
 @pytest.mark.parametrize("project", ["not json", "[]", '{"tree": {"A": {"$path": 5}}}'])
 def test_roblox_malformed_rojo_project_is_ignored(tmp_path, project):
     edges = _roblox_edges(
