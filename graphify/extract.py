@@ -48,7 +48,7 @@ from graphify.rcfile import (
     get_language_overrides,
     set_language_overrides,
 )
-from graphify.extractors.engine import _cpp_is_header_guard, _cpp_qualified_matches, _js_import_is_type_only
+from graphify.extractors.engine import _cpp_is_header_guard, _cpp_qualified_matches, _js_import_is_type_only, _lua_is_require_call
 from graphify.extractors.typescript_tags import _TS_TYPED_TAG_END_RE, mask_ts_tag_type_arguments
 from graphify.extractors.base import (  # noqa: F401
     _LANGUAGE_BUILTIN_GLOBALS,
@@ -97,6 +97,7 @@ from graphify.extractors.powershell import extract_powershell, extract_powershel
 from graphify.extractors.r import extract_r, resolve_r_sourced_calls  # noqa: F401
 from graphify.extractors.razor import extract_razor  # noqa: F401
 from graphify.extractors.robot import extract_robot  # noqa: F401
+from graphify.extractors.roblox import resolve_roblox_module, roblox_instance_path
 from graphify.extractors.rust import extract_rust  # noqa: F401
 from graphify.extractors.sln import extract_sln  # noqa: F401
 from graphify.extractors.solidity import (  # noqa: F401
@@ -1858,15 +1859,36 @@ _PHP_CONFIG = LanguageConfig(
 )
 
 
+def _lua_required_instance(node, source: bytes) -> list[str] | None:
+    """The Roblox instance path passed to the first require() inside *node*."""
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if current.type == "function_call" and _lua_is_require_call(current, source):
+            args = current.child_by_field_name("arguments")
+            if args is None or not args.named_children:
+                return None
+            return roblox_instance_path(args.named_children[0], source)
+        pending.extend(reversed(current.named_children))
+    return None
+
+
 def _import_lua(node, source: bytes, file_nid: str, stem: str, edges: list, str_path: str, scope_stack: list[str] | None = None) -> None:
-    """Extract require('module') from Lua variable_declaration nodes."""
+    """Extract require('module') and Roblox require(script.Parent.Module) imports."""
     text = _read_text(node, source)
     import re
     m = re.search(r"""require\s*[\('"]\s*['"]?([^'")\s]+)""", text)
     if m:
         raw_module = m.group(1)
         if raw_module:
-            tgt_nid = _resolve_lua_import_target(raw_module, str_path)
+            instance = None
+            if not re.search(r"""['"]""", m.group(0)):
+                instance = _lua_required_instance(node, source)
+            if instance:
+                module = resolve_roblox_module(instance, str_path)
+                tgt_nid = _make_id(str(module)) if module else ""
+            else:
+                tgt_nid = _resolve_lua_import_target(raw_module, str_path)
             if tgt_nid:
                 edges.append({
                     "source": file_nid,
