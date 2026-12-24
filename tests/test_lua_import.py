@@ -305,6 +305,28 @@ def test_roblox_require_uses_last_assignment_of_a_reassigned_local(tmp_path):
     assert edges == {("src_main", "src_new_mod")}
 
 
+@pytest.mark.parametrize(
+    "opening",
+    [
+        "connect(function(folder)",
+        "connect(function(folder: Folder, index: number)",
+        "for _, folder in ipairs(list) do",
+        "for folder = 1, 2 do",
+    ],
+)
+def test_roblox_require_ignores_an_outer_local_shadowed_by_a_parameter(tmp_path, opening):
+    closing = "end)" if opening.startswith("connect") else "end"
+    edges = _roblox_edges(
+        tmp_path,
+        {
+            "src/Main.luau": "local folder = script.Parent.New\n"
+            f"{opening}\n\tlocal M = require(folder.Mod)\n{closing}\n",
+            "src/New/Mod.luau": _COINS,
+        },
+    )
+    assert ("src_main", "src_new_mod") not in edges
+
+
 @pytest.mark.parametrize("linked", ["default.project.json", "src/shared", "src/shared/Coins.luau"])
 def test_roblox_require_never_follows_a_symlink_out_of_the_scan_root(tmp_path, monkeypatch, linked):
     """Following one is enough to leak SMB credentials when it targets a UNC share."""

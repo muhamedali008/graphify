@@ -32,6 +32,25 @@ def _string_value(node: Any, source: bytes) -> str | None:
     return _read_text(content, source) if content is not None else None
 
 
+def _bound_names(scope: Any, source: bytes) -> set[str]:
+    """The parameters or loop variables that *scope* itself introduces."""
+    if scope.type in ("function_definition", "function_declaration"):
+        names = scope.child_by_field_name("parameters")
+    elif scope.type == "for_statement":
+        names = scope.child_by_field_name("clause")
+        if names is not None and names.type == "for_generic_clause":
+            names = names.named_children[0]
+    else:
+        return set()
+    if names is None:
+        return set()
+    # The Lua grammar parses a typed `name: Type` as an ERROR holding the name.
+    nodes = names.children_by_field_name("name") + [
+        child for error in names.children if error.type == "ERROR" for child in error.children
+    ]
+    return {_read_text(node, source) for node in nodes if node.type == "identifier"}
+
+
 def _local_value(identifier: Any, source: bytes) -> Any:
     """The expression last assigned to *identifier* in the blocks around it."""
     name = _read_text(identifier, source)
@@ -59,6 +78,8 @@ def _local_value(identifier: Any, source: bytes) -> Any:
                         found = value
         if found is not None:
             return found
+        if name in _bound_names(scope, source):
+            return scope  # A parameter or loop variable: bound here, value unknown.
         scope = scope.parent
     return None
 
