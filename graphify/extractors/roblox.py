@@ -78,8 +78,11 @@ def _local_value(identifier: Any, source: bytes) -> Any:
                         found = value
         if found is not None:
             return found
-        if name in _bound_names(scope, source):
-            return scope  # A parameter or loop variable: bound here, value unknown.
+        body = scope.child_by_field_name("body")
+        # A loop header still sees the outer name; only the body sees the new one.
+        if (body is not None and identifier.start_byte >= body.start_byte
+                and name in _bound_names(scope, source)):
+            return scope  # A parameter or loop variable: value unknown.
         scope = scope.parent
     return None
 
@@ -132,27 +135,35 @@ def _stays_in_root(path: Path, root: Path | None) -> bool:
     Links are read, never followed: on Windows even resolving one that targets
     a UNC share contacts that host (GHSA-g6c9-j4vm-mwq4).
     """
+    if not _safe_to_probe(path, root):
+        return False
     if root is None:
-        return _safe_to_probe(path, root)
+        return True
     base = os.path.abspath(root)
-    target = os.path.abspath(path)
-    for _ in range(40):  # the usual OS limit on chained links
-        if not _safe_to_probe(Path(target), Path(base)):
+    here = base
+    pending = list(reversed(Path(os.path.abspath(path)).relative_to(base).parts))
+    links = 0
+    while pending:
+        part = pending.pop()
+        # `here` holds no links, so its lexical parent is its real one.
+        step = os.path.dirname(here) if part == ".." else os.path.join(here, part)
+        if not _safe_to_probe(Path(step), Path(base)):
             return False
-        here = base
-        parts = Path(target).relative_to(base).parts
-        for index, part in enumerate(parts):
-            here = os.path.join(here, part)
-            if os.path.islink(here):
-                try:
-                    link = os.readlink(here)
-                except OSError:
-                    return False
-                target = os.path.normpath(os.path.join(os.path.dirname(here), link, *parts[index + 1:]))
-                break
-        else:
-            return True
-    return False
+        if not os.path.islink(step):
+            here = step
+            continue
+        links += 1
+        try:
+            link = Path(os.readlink(step))
+            if link.anchor:
+                link = link.relative_to(base)
+                here = base
+        except (OSError, ValueError):
+            return False
+        if links > 40:  # the usual OS limit on chained links
+            return False
+        pending.extend(reversed(link.parts))
+    return True
 
 
 def _scan_root(script: Path) -> Path | None:

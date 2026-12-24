@@ -327,6 +327,18 @@ def test_roblox_require_ignores_an_outer_local_shadowed_by_a_parameter(tmp_path,
     assert ("src_main", "src_new_mod") not in edges
 
 
+def test_roblox_require_in_a_loop_header_still_sees_the_outer_local(tmp_path):
+    edges = _roblox_edges(
+        tmp_path,
+        {
+            "src/Main.luau": "local folder = script.Parent.New\n"
+            "for _, folder in ipairs(require(folder.Mod)) do\nend\n",
+            "src/New/Mod.luau": _COINS,
+        },
+    )
+    assert edges == {("src_main", "src_new_mod")}
+
+
 @pytest.mark.parametrize("linked", ["default.project.json", "src/shared", "src/shared/Coins.luau"])
 def test_roblox_require_never_follows_a_symlink_out_of_the_scan_root(tmp_path, monkeypatch, linked):
     """Following one is enough to leak SMB credentials when it targets a UNC share."""
@@ -356,6 +368,21 @@ def test_roblox_require_never_follows_a_symlink_out_of_the_scan_root(tmp_path, m
     result = extract([main], root=game, cache_root=tmp_path / "cache", parallel=False)
     assert _import_edges(result) == set()
     assert followed == []
+
+
+def test_roblox_require_rejects_a_link_that_passes_through_an_outside_link(tmp_path):
+    """`evil/../Secret.luau` is the parent of evil's target, not a sibling of evil."""
+    game = tmp_path / "game"
+    main = _write(game / "Main.luau", "local L = require(script.Parent.Link)\n")
+    _write(tmp_path / "outside" / "Secret.luau", _COINS)
+    (tmp_path / "outside" / "deep").mkdir()
+    try:
+        (game / "evil").symlink_to(tmp_path / "outside" / "deep", target_is_directory=True)
+        (game / "Link.luau").symlink_to(Path("evil") / ".." / "Secret.luau")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    result = extract([main], root=game, cache_root=tmp_path / "cache", parallel=False)
+    assert _import_edges(result) == set()
 
 
 def test_roblox_require_follows_a_symlink_inside_the_scan_root(tmp_path):
